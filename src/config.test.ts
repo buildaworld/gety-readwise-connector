@@ -157,14 +157,24 @@ Deno.test('parseReindex matches nothing rather than guessing', () => {
 Deno.test('signatures change only with the fields they cover', () => {
 	assert.equal(
 		scopeSignature({ includeHighlights: true, includeFeed: false }),
-		'highlights=true;feed=false;books=false',
+		'highlights=true;feed=false',
 	);
 	assert.equal(
 		scopeSignature({ includeHighlights: false, includeFeed: true }),
-		'highlights=false;feed=true;books=false',
+		'highlights=false;feed=true',
 	);
-	assert.equal(contentSignature({ fetchFullContent: true }), 'full=true');
-	assert.equal(contentSignature({ fetchFullContent: false }), 'full=false');
+	assert.equal(
+		contentSignature({ fetchFullContent: true }),
+		'full=true;max=8388608',
+	);
+	assert.equal(
+		contentSignature({ fetchFullContent: false }),
+		'full=false;max=8388608',
+	);
+	assert.notEqual(
+		contentSignature({ fetchFullContent: true, maxContentBytes: 524288 }),
+		contentSignature({ fetchFullContent: true, maxContentBytes: 1048576 }),
+	);
 });
 
 Deno.test('contentBytes clamps the size setting', () => {

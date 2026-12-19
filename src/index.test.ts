@@ -300,7 +300,7 @@ Deno.test('isInScope applies the feed and highlight filters', () => {
 
 Deno.test('scopeSignature changes only with scope-affecting flags', () => {
 	const base = { includeHighlights: true, includeFeed: false };
-	assert.equal(scopeSignature(base), 'highlights=true;feed=false;books=false');
+	assert.equal(scopeSignature(base), 'highlights=true;feed=false');
 	assert.notEqual(
 		scopeSignature(base),
 		scopeSignature({ ...base, includeFeed: true }),

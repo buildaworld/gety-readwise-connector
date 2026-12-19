@@ -65,8 +65,9 @@ export type { ReaderState } from './state.ts';
  * 5: highlights carry their parent's title.
  * 6: documents pin Reader's summary and note on top, highlights carry a byline,
  *    and the text of one document is capped by `max_content_kb`.
+ * 7: self-closing noise tags no longer swallow the rest of a page's HTML.
  */
-export const EXTRACT_VERSION = 6;
+export const EXTRACT_VERSION = 7;
 
 const LOG = 'readwise_reader:';
 
@@ -116,9 +117,10 @@ export default class ReadwiseReaderConnector
 		// keeps every parent ahead of its children in what Gety receives, which
 		// matters because deleting a document takes its descendants with it.
 		const deferred: ReaderDocument[] = [];
-		// No real library needs to hold more than a page or two of children; the
-		// cap only guards memory on a pathological pass.
-		const MAX_PENDING_CHILDREN = 2_000;
+		// Highlights are small and child documents have to wait until their
+		// parent is seen to learn its title; a library with thousands of
+		// highlights and a parent near the end of the walk needs the room.
+		const MAX_PENDING_CHILDREN = 25_000;
 		const state: ReaderState = { ...previous, scope, content, extract };
 		const current = (): ReaderState => ({ ...state, ids: [...known] });
 
@@ -200,14 +202,28 @@ export default class ReadwiseReaderConnector
 			// Deletes are yielded before any write so an interrupted rebuild leaves
 			// a null cursor behind: the next poll starts over instead of trusting a
 			// half-refreshed index.
+			const forced = pending && request != null && request.force;
 			if (rebuild) {
-				const stale = [...known];
+				// Classic-API book highlights are deleted too: they carry RW2 ids
+				// that never appear in the Reader v3 walk, so omitting them here
+				// would leave them behind forever.
+				const stale = [...known, ...(state.v2ids ?? [])];
 				known.clear();
 				titles.clear();
+				authors.clear();
+				state.v2ids = [];
 				state.cursor = null;
 				state.resumeCursor = null;
 				removed += stale.length;
 				yield { updates: deletesFor(stale), state: current() };
+			} else if (!options.includeV2Books && (state.v2ids?.length ?? 0) > 0) {
+				// Turning book highlights off only removes the classic-API
+				// documents: rebuilding the whole Reader library for it would
+				// throw away thousands of untouched v3 documents for nothing.
+				const staleV2 = state.v2ids ?? [];
+				state.v2ids = [];
+				removed += staleV2.length;
+				yield { updates: deletesFor(staleV2), state: current() };
 			}
 
 			const full = state.cursor == null;
@@ -344,6 +360,8 @@ export default class ReadwiseReaderConnector
 					if (updates.length === 0) {
 						continue;
 					}
+					state.titles = Object.fromEntries(titles);
+					state.authors = Object.fromEntries(authors);
 					upserts += 1;
 					yield { updates, state: current() };
 				}
@@ -363,7 +381,10 @@ export default class ReadwiseReaderConnector
 					this.signal,
 					limiter,
 				);
-				const before = new Set(previous.v2ids ?? []);
+				// `state.v2ids` is already empty if this poll rebuilt the index
+				// (those old ids were deleted with the rest); otherwise it is the
+				// classic-API index from the previous poll.
+				const before = new Set(state.v2ids ?? []);
 				const seen = new Set<string>();
 				const updates: DocUpdate[] = [];
 				for (const highlight of pull.items) {
@@ -394,17 +415,31 @@ export default class ReadwiseReaderConnector
 					const plan = planReconcile(
 						before,
 						seen,
-						previous.collapses ?? 0,
+						previous.v2Collapses ?? 0,
 					);
 					state.v2ids = [...seen];
-					if (plan.collapsed) {
+					state.v2Collapses = plan.consecutiveCollapses;
+					if (plan.collapsed && !forced) {
+						// Keep the counter between polls so three identical truncated
+						// pulls eventually confirm real deletions; resetting it here
+						// would make book-highlight cleanup impossible forever.
 						console.warn(
 							`${LOG} book highlights: saw only ${plan.seenCount} of ` +
 								`${plan.knownCount}; withholding ${plan.missing.length} ` +
-								'deletion(s) this time',
+								`deletion(s) this time ` +
+								`(attempt ${plan.consecutiveCollapses} of ` +
+								`${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to ` +
+								'"reconcile-force" to apply them now.',
 						);
 					} else {
+						if (plan.collapsed) {
+							console.warn(
+								`${LOG} book highlights: applying ${plan.missing.length} ` +
+									'deletion(s) with the drift guard overridden',
+							);
+						}
 						updates.push(...deletesFor(plan.missing));
+						state.v2Collapses = 0;
 					}
 				} else {
 					state.v2ids = [...seen];
@@ -425,53 +460,63 @@ export default class ReadwiseReaderConnector
 			if (options.reconcileDeletes) {
 				// `reconcile-force` is a one-shot request, so it must not be
 				// consumed by a poll that is not due to reconcile.
-				const forced = pending && request != null && request.force;
 				const due = forced || state.pollsSinceReconcile >=
 						options.reconcileIntervalPolls;
 				if (due) {
 					const seen = await this.enumerate(options, limiter);
-					const plan = planReconcile(
-						known,
-						seen,
-						previous.collapses ?? 0,
-					);
-					state.collapses = plan.consecutiveCollapses;
-					if (plan.collapsed && !forced) {
-						// Back off to the next scheduled check instead of re-walking
-						// the library on every poll. Repeated identical answers
-						// eventually pass as real deletions: see planReconcile.
+					if (seen == null) {
+						// The enumeration stopped early (page limit or cursor loop),
+						// so its missing ids are not proof of deletion. Back off to
+						// the next scheduled check rather than re-walking a large
+						// library on every poll.
 						state.pollsSinceReconcile = 0;
 						console.warn(
-							`${LOG} full check saw only ${plan.seenCount} of ` +
-								`${plan.knownCount} documents; withholding ` +
-								`${plan.missingCount} deletion(s) this time ` +
-								`(attempt ${plan.consecutiveCollapses} of ` +
-								`${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to ` +
-								'"reconcile-force" to apply them now.',
+							`${LOG} full check did not finish; skipping deletion ` +
+								'this time and trying again at the next scheduled check',
 						);
 					} else {
-						if (plan.collapsed) {
+						const plan = planReconcile(
+							known,
+							seen,
+							previous.collapses ?? 0,
+						);
+						state.collapses = plan.consecutiveCollapses;
+						if (plan.collapsed && !forced) {
+							// Back off to the next scheduled check instead of re-walking
+							// the library on every poll. Repeated identical answers
+							// eventually pass as real deletions: see planReconcile.
+							state.pollsSinceReconcile = 0;
 							console.warn(
-								`${LOG} applying ${plan.missingCount} deletion(s) with the ` +
-									'drift guard overridden',
+								`${LOG} full check saw only ${plan.seenCount} of ` +
+									`${plan.knownCount} documents; withholding ` +
+									`${plan.missingCount} deletion(s) this time ` +
+									`(attempt ${plan.consecutiveCollapses} of ` +
+									`${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to ` +
+									'"reconcile-force" to apply them now.',
 							);
-						}
-						for (const id of plan.missing) {
-							known.delete(id);
-						}
-						removed += plan.missing.length;
-						state.pollsSinceReconcile = 0;
-						state.collapses = 0;
-						if (plan.missing.length > 0) {
-							yield {
-								updates: deletesFor(plan.missing),
-								state: current(),
-							};
+						} else {
+							if (plan.collapsed) {
+								console.warn(
+									`${LOG} applying ${plan.missingCount} deletion(s) with the ` +
+										'drift guard overridden',
+								);
+							}
+							for (const id of plan.missing) {
+								known.delete(id);
+							}
+							removed += plan.missing.length;
+							state.pollsSinceReconcile = 0;
+							state.collapses = 0;
+							if (plan.missing.length > 0) {
+								yield {
+									updates: deletesFor(plan.missing),
+									state: current(),
+								};
+							}
 						}
 					}
 				}
 			}
-
 			console.log(
 				`${LOG} ${full ? 'full' : 'delta'} pass done: ${upserts} ` +
 					`upsert(s), ${removed} delete(s), ${pages} page(s) in ${
@@ -557,6 +602,13 @@ export default class ReadwiseReaderConnector
 		// A plain upsert: Gety applies it even when `doc_updated_at` has not
 		// moved, and deleting first would cascade to the document's children.
 		known.add(id);
+		titles.set(id, wire.title);
+		const author = metadataString(wire.metadata, 'author');
+		if (author != null) {
+			authors.set(id, author);
+		} else {
+			authors.delete(id);
+		}
 		return [upsert(wire)];
 	}
 
@@ -590,14 +642,16 @@ export default class ReadwiseReaderConnector
 	private async enumerate(
 		options: Options,
 		limiter: RateLimiter,
-	): Promise<Set<string>> {
+	): Promise<Set<string> | null> {
 		const seen = new Set<string>();
+		const walk = newWalk();
 		for await (
 			const page of listPages(
 				options.token,
 				{ limit: DEFAULT_LIMIT },
 				this.signal,
 				limiter,
+				walk,
 			)
 		) {
 			for (const doc of page.results ?? []) {
@@ -606,6 +660,13 @@ export default class ReadwiseReaderConnector
 					seen.add(id);
 				}
 			}
+		}
+		if (!walk.completed) {
+			console.warn(
+				`${LOG} enumeration stopped early after ${walk.pages} page(s) ` +
+					`(${walk.reason}); the missing ids cannot be trusted for deletion`,
+			);
+			return null;
 		}
 		return seen;
 	}

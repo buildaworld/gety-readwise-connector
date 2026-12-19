@@ -41,6 +41,8 @@ export type ReaderState = {
 	pollsSinceReconcile?: number | null;
 	/** Back-to-back truncated enumerations, see `planReconcile`. */
 	collapses?: number | null;
+	/** The same counter for the classic-API book highlights, tracked separately. */
+	v2Collapses?: number | null;
 	/** Last `reindex` request acted on, so one request only runs once. */
 	lastReindex?: string | null;
 	/**
@@ -72,6 +74,7 @@ export function emptyState(): ReaderState {
 		resumeCursor: null,
 		pollsSinceReconcile: 0,
 		collapses: 0,
+		v2Collapses: 0,
 		lastReindex: null,
 		titles: {},
 		authors: {},
@@ -93,6 +96,7 @@ export function normalizeState(raw: unknown): ReaderState {
 	const record = raw as Record<string, unknown>;
 	const polls = Number(record.pollsSinceReconcile);
 	const collapses = Number(record.collapses);
+	const v2Collapses = Number(record.v2Collapses);
 	return {
 		version: finiteInteger(record.version) ?? STATE_VERSION,
 		scope: typeof record.scope === 'string' ? record.scope : null,
@@ -111,6 +115,9 @@ export function normalizeState(raw: unknown): ReaderState {
 			: 0,
 		collapses: Number.isFinite(collapses) && collapses >= 0
 			? Math.floor(collapses)
+			: 0,
+		v2Collapses: Number.isFinite(v2Collapses) && v2Collapses >= 0
+			? Math.floor(v2Collapses)
 			: 0,
 		lastReindex: typeof record.lastReindex === 'string' && record.lastReindex
 			? record.lastReindex

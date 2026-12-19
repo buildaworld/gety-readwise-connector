@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
 	decodeEntities,
 	formatTimestamp,
+	hasTranscriptLines,
 	htmlToMarkdown,
 	stripNoise,
 } from './html.ts';
@@ -219,4 +220,38 @@ Deno.test('htmlToMarkdown merges transcript captions inside one window', () => {
 		htmlToMarkdown(html).split('\n').filter((line) => line !== '').join('\n'),
 		'[00:00] hello world again\n[01:01] later',
 	);
+});
+
+Deno.test('stripNoise ignores self-closing noise tags instead of eating the article', () => {
+	// A self-closing <svg/> in the header used to be treated as an opening tag
+	// and swallow everything up to the footer's </svg>.
+	const html = '<header><svg class="logo" /></header>' +
+		'<article><p>Crucial paragraph.</p></article>' +
+		'<footer><svg><path /></svg></footer>';
+	assert.equal(stripNoise(html).includes('Crucial paragraph.'), true);
+	assert.equal(htmlToMarkdown(html), 'Crucial paragraph.');
+	assert.equal(
+		htmlToMarkdown(
+			'<p>Before</p><script src="analytics.js" /><p>After</p>',
+		),
+		'Before\n\nAfter',
+	);
+});
+
+Deno.test('htmlToMarkdown pre-trims oversized HTML at a tag boundary', () => {
+	const html = '<p>first paragraph</p>'.repeat(50) + '<p>LAST_MARKER</p>';
+	const markdown = htmlToMarkdown(html, 120);
+	assert.equal(markdown.includes('LAST_MARKER'), false);
+	assert.match(markdown, /first paragraph/);
+	assert.equal(markdown.includes('<p'), false);
+});
+
+Deno.test('hasTranscriptLines only triggers on line-leading timestamps', () => {
+	assert.equal(
+		hasTranscriptLines('See [the talk](https://example.com)'),
+		false,
+	);
+	assert.equal(hasTranscriptLines('clips [1:05] here'), false);
+	assert.equal(hasTranscriptLines('intro\n[01:01] caption'), true);
+	assert.equal(hasTranscriptLines('[1:02:03] caption'), true);
 });

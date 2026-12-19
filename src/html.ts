@@ -159,13 +159,21 @@ export function decodeEntities(value: string): string {
 
 /** Removes comments and subtrees that never contain article text. */
 export function stripNoise(html: string): string {
-	const pattern = new RegExp(
-		`<(${DROPPED_ELEMENTS.join('|')})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`,
+	const names = DROPPED_ELEMENTS.join('|');
+	const attributes = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+	// A self-closing noise tag (a header logo `<svg/>`, an analytics
+	// `<script .../>`) has no subtree to remove. Leaving it in place makes the
+	// paired pattern below treat it as an opening tag and swallow everything up
+	// to the next matching closing tag, which is often the footer's.
+	const selfClosing = new RegExp(`<(?:${names})\\b${attributes}\\/>`, 'gi');
+	const paired = new RegExp(
+		`<(${names})\\b${attributes}(?<!\\/)>[\\s\\S]*?<\\/\\1\\s*>`,
 		'gi',
 	);
 	return html
+		.replace(selfClosing, ' ')
 		.replace(/<!--[\s\S]*?-->/g, ' ')
-		.replace(pattern, ' ');
+		.replace(paired, ' ');
 }
 
 /**
@@ -288,7 +296,36 @@ export function mergeTranscriptLines(
 	return out.join('\n');
 }
 
-export function htmlToMarkdown(html: string): string {
+/**
+ * Trims cleaned HTML to a code-unit budget without cutting inside a tag, so an
+ * oversized EPUB/PDF is not fully tokenised only to be capped afterwards.
+ */
+function trimHtmlAtTagBoundary(html: string, maxChars: number): string {
+	if (html.length <= maxChars) {
+		return html;
+	}
+	const lastOpen = html.lastIndexOf('<', maxChars - 1);
+	const lastClose = html.lastIndexOf('>', maxChars - 1);
+	if (lastOpen > lastClose) {
+		// The budget falls inside a tag: stop after the previous complete tag
+		// rather than handing the tokenizer a broken opening tag.
+		return lastClose > 0
+			? html.slice(0, lastClose + 1)
+			: html.slice(0, maxChars);
+	}
+	return html.slice(0, maxChars);
+}
+
+/**
+ * Whether the Markdown looks like a transcript: at least one line begins with a
+ * bracketed `MM:SS` (or `HH:MM:SS`) timestamp. A plain link `](` or an inline
+ * `[1:05]` mention is not one and should not pay for the merging pass.
+ */
+export function hasTranscriptLines(markdown: string): boolean {
+	return /^\[\d{1,3}:\d{2}(?::\d{2})?\]/m.test(markdown);
+}
+
+export function htmlToMarkdown(html: string, maxHtmlChars?: number): string {
 	if (typeof html !== 'string' || html.trim() === '') {
 		return '';
 	}
@@ -534,7 +571,11 @@ export function htmlToMarkdown(html: string): string {
 		blank();
 	};
 
-	const tokens = stripNoise(html).match(TOKEN_PATTERN) ?? [];
+	let cleaned = stripNoise(html);
+	if (maxHtmlChars != null && cleaned.length > maxHtmlChars) {
+		cleaned = trimHtmlAtTagBoundary(cleaned, maxHtmlChars);
+	}
+	const tokens = cleaned.match(TOKEN_PATTERN) ?? [];
 
 	for (const token of tokens) {
 		if (token.startsWith('<!--')) {
@@ -796,8 +837,8 @@ export function htmlToMarkdown(html: string): string {
 
 	let markdown = normalize(chunks.join(''));
 	if (markdown.trim() === '') {
-		markdown = fallbackText(html);
-	} else if (markdown.includes('](') || /\[\d{1,3}:\d{2}/.test(markdown)) {
+		markdown = fallbackText(cleaned);
+	} else if (hasTranscriptLines(markdown)) {
 		// Only pay for the transcript pass when the document could contain one.
 		markdown = mergeTranscriptLines(markdown);
 	}

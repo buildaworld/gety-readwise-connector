@@ -15,6 +15,7 @@ Deno.test('emptyState starts a library from scratch', () => {
 	assert.equal(state.resumeCursor, null);
 	assert.equal(state.pollsSinceReconcile, 0);
 	assert.equal(state.collapses, 0);
+	assert.equal(state.v2Collapses, 0);
 	assert.equal(state.lastReindex, null);
 });
 
@@ -36,6 +37,7 @@ Deno.test('normalizeState keeps a well-formed state', () => {
 		resumeCursor: null,
 		pollsSinceReconcile: 7,
 		collapses: 0,
+		v2Collapses: 2,
 		lastReindex: 'all',
 		titles: {},
 		authors: {},
@@ -51,6 +53,7 @@ Deno.test('normalizeState keeps a well-formed state', () => {
 		resumeCursor: null,
 		pollsSinceReconcile: 7,
 		collapses: 0,
+		v2Collapses: 2,
 		lastReindex: 'all',
 		titles: {},
 		authors: {},
@@ -74,6 +77,7 @@ Deno.test('normalizeState drops fields it cannot trust', () => {
 	assert.equal(state.resumeCursor, null);
 	assert.equal(state.pollsSinceReconcile, 0);
 	assert.equal(state.collapses, 0);
+	assert.equal(state.v2Collapses, 0);
 	assert.equal(state.lastReindex, null);
 });
 

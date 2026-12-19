@@ -151,11 +151,14 @@ function decodeEntities(value) {
   );
 }
 function stripNoise(html) {
-  const pattern = new RegExp(
-    `<(${DROPPED_ELEMENTS.join("|")})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`,
+  const names = DROPPED_ELEMENTS.join("|");
+  const attributes = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+  const selfClosing = new RegExp(`<(?:${names})\\b${attributes}\\/>`, "gi");
+  const paired = new RegExp(
+    `<(${names})\\b${attributes}(?<!\\/)>[\\s\\S]*?<\\/\\1\\s*>`,
     "gi"
   );
-  return html.replace(/<!--[\s\S]*?-->/g, " ").replace(pattern, " ");
+  return html.replace(selfClosing, " ").replace(/<!--[\s\S]*?-->/g, " ").replace(paired, " ");
 }
 var TOKEN_PATTERN = /<(?:[^>"']|"[^"]*"|'[^']*')*>|[^<]+/g;
 var TAG_PATTERN = /^<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)\/?>$/;
@@ -223,7 +226,21 @@ function mergeTranscriptLines(markdown, cadenceSeconds = TRANSCRIPT_CADENCE_SECO
   }
   return out.join("\n");
 }
-function htmlToMarkdown(html) {
+function trimHtmlAtTagBoundary(html, maxChars) {
+  if (html.length <= maxChars) {
+    return html;
+  }
+  const lastOpen = html.lastIndexOf("<", maxChars - 1);
+  const lastClose = html.lastIndexOf(">", maxChars - 1);
+  if (lastOpen > lastClose) {
+    return lastClose > 0 ? html.slice(0, lastClose + 1) : html.slice(0, maxChars);
+  }
+  return html.slice(0, maxChars);
+}
+function hasTranscriptLines(markdown) {
+  return /^\[\d{1,3}:\d{2}(?::\d{2})?\]/m.test(markdown);
+}
+function htmlToMarkdown(html, maxHtmlChars) {
   if (typeof html !== "string" || html.trim() === "") {
     return "";
   }
@@ -416,7 +433,11 @@ function htmlToMarkdown(html) {
     atLineStart = false;
     blank();
   };
-  const tokens = stripNoise(html).match(TOKEN_PATTERN) ?? [];
+  let cleaned = stripNoise(html);
+  if (maxHtmlChars != null && cleaned.length > maxHtmlChars) {
+    cleaned = trimHtmlAtTagBoundary(cleaned, maxHtmlChars);
+  }
+  const tokens = cleaned.match(TOKEN_PATTERN) ?? [];
   for (const token of tokens) {
     if (token.startsWith("<!--")) {
       continue;
@@ -647,8 +668,8 @@ ${code}
   }
   let markdown = normalize(chunks.join(""));
   if (markdown.trim() === "") {
-    markdown = fallbackText(html);
-  } else if (markdown.includes("](") || /\[\d{1,3}:\d{2}/.test(markdown)) {
+    markdown = fallbackText(cleaned);
+  } else if (hasTranscriptLines(markdown)) {
     markdown = mergeTranscriptLines(markdown);
   }
   return markdown;
@@ -705,7 +726,7 @@ function createRateLimiter(minGapMs = DEFAULT_MIN_GAP_MS) {
 function requireToken(value) {
   if (typeof value !== "string" || value.trim() === "") {
     throw new Error(
-      `Readwise Reader connector config field "token" is required. Create one at ${ACCESS_TOKEN_URL}.`
+      `Readwise Reader connector config field 'token' (Access Token) is required. Create one at ${ACCESS_TOKEN_URL}.`
     );
   }
   return value.trim();
@@ -725,6 +746,9 @@ async function* listPages(token, query, signal, limiter = createRateLimiter(0), 
       limiter
     );
     walk.pages += 1;
+    if (walk.pages % 25 === 0) {
+      console.info(`readwise_reader: listed ${walk.pages} page(s) so far`);
+    }
     yield page;
     const next = page.nextPageCursor;
     if (typeof next !== "string" || next === "") {
@@ -832,6 +856,10 @@ var OFFLINE_CODES = /* @__PURE__ */ new Set([
   "ENETDOWN",
   "ECONNREFUSED"
 ]);
+var OFFLINE_MESSAGE = new RegExp(
+  "(?:dns error|failed to lookup address|network is unreachable|no route to host|host is unreachable|connection refused)",
+  "i"
+);
 function isOfflineError(error) {
   if (error instanceof OfflineError) {
     return true;
@@ -844,6 +872,9 @@ function isOfflineError(error) {
     return true;
   }
   if (typeof record.code === "string" && OFFLINE_CODES.has(record.code)) {
+    return true;
+  }
+  if ((error instanceof TypeError || record.name === "TypeError") && typeof record.message === "string" && OFFLINE_MESSAGE.test(record.message)) {
     return true;
   }
   if (record.cause != null && isOfflineError(record.cause)) {
@@ -946,7 +977,7 @@ async function describeError(route, response) {
   if (response.status === 401 || response.status === 403) {
     return new Error(
       `${message}
-The access token was rejected. Copy a fresh token from ${ACCESS_TOKEN_URL} into the connector's \u8BBF\u95EE\u4EE4\u724C (Access Token) field. Reader tokens are long-lived, but they are invalidated when the account password or Readwise session changes.`
+Readwise rejected the token. Copy a fresh value from ${ACCESS_TOKEN_URL} into the connector's 'token' (Access Token) field. Reader tokens are long-lived, but they are invalidated when the account password or Readwise session changes.`
     );
   }
   if (response.status === 429) {
@@ -1013,6 +1044,9 @@ async function collectV2(first, token, signal, limiter) {
       "/api/v2/"
     );
     pages += 1;
+    if (pages % 25 === 0) {
+      console.info(`readwise_reader: read ${pages} page(s) from ${first}`);
+    }
     items.push(...page.results ?? []);
     const next = page.next;
     url = typeof next === "string" && next !== "" ? next : null;
@@ -1178,12 +1212,13 @@ function buildDoc(doc, options, parent) {
 }
 function buildContent(doc, options, parent) {
   const limit = options.maxContentBytes ?? MAX_DOC_BYTES;
+  const maxHtmlChars = limit < MAX_DOC_BYTES ? Math.max(limit * 8, 2 * 1024 * 1024) : void 0;
   const kind = documentKind(doc);
   let body = null;
   if (options.fetchFullContent) {
     const html = nonEmptyString(doc.html_content);
     if (html != null) {
-      const markdown2 = htmlToMarkdown(html);
+      const markdown2 = htmlToMarkdown(html, maxHtmlChars);
       if (markdown2.trim() !== "") {
         body = { text: markdown2, format: "markdown" };
       }
@@ -1193,7 +1228,7 @@ function buildContent(doc, options, parent) {
     const raw = nonEmptyString(doc.content) ?? nonEmptyString(doc.text);
     if (raw != null) {
       const looksLikeHtml = LOOKS_LIKE_HTML.test(raw);
-      const text = looksLikeHtml ? htmlToMarkdown(raw) : raw;
+      const text = looksLikeHtml ? htmlToMarkdown(raw, maxHtmlChars) : raw;
       if (text.trim() !== "") {
         body = { text, format: looksLikeHtml ? "markdown" : "plaintext" };
       }
@@ -1501,10 +1536,10 @@ function parseReindex(value) {
   return { raw, all: false, ids, force };
 }
 function scopeSignature(options) {
-  return `highlights=${options.includeHighlights};feed=${options.includeFeed};books=${options.includeV2Books === true}`;
+  return `highlights=${options.includeHighlights};feed=${options.includeFeed}`;
 }
 function contentSignature(options) {
-  return `full=${options.fetchFullContent}`;
+  return `full=${options.fetchFullContent};max=${options.maxContentBytes ?? MAX_DOC_BYTES}`;
 }
 function flag(value, fallback) {
   if (typeof value === "boolean") {
@@ -1567,6 +1602,7 @@ function emptyState() {
     resumeCursor: null,
     pollsSinceReconcile: 0,
     collapses: 0,
+    v2Collapses: 0,
     lastReindex: null,
     titles: {},
     authors: {},
@@ -1580,6 +1616,7 @@ function normalizeState(raw) {
   const record = raw;
   const polls = Number(record.pollsSinceReconcile);
   const collapses = Number(record.collapses);
+  const v2Collapses = Number(record.v2Collapses);
   return {
     version: finiteInteger(record.version) ?? STATE_VERSION,
     scope: typeof record.scope === "string" ? record.scope : null,
@@ -1590,6 +1627,7 @@ function normalizeState(raw) {
     resumeCursor: typeof record.resumeCursor === "string" && record.resumeCursor !== "" ? record.resumeCursor : null,
     pollsSinceReconcile: Number.isFinite(polls) && polls >= 0 ? Math.floor(polls) : 0,
     collapses: Number.isFinite(collapses) && collapses >= 0 ? Math.floor(collapses) : 0,
+    v2Collapses: Number.isFinite(v2Collapses) && v2Collapses >= 0 ? Math.floor(v2Collapses) : 0,
     lastReindex: typeof record.lastReindex === "string" && record.lastReindex ? record.lastReindex : null,
     titles: titleMap(record.titles),
     authors: titleMap(record.authors),
@@ -1633,7 +1671,7 @@ function finiteInteger(value) {
 }
 
 // src/index.ts
-var EXTRACT_VERSION = 6;
+var EXTRACT_VERSION = 7;
 var LOG = "readwise_reader:";
 var ReadwiseReaderConnector = class extends Connector {
   /**
@@ -1664,7 +1702,7 @@ var ReadwiseReaderConnector = class extends Connector {
       Object.entries(previous.authors ?? {})
     );
     const deferred = [];
-    const MAX_PENDING_CHILDREN = 2e3;
+    const MAX_PENDING_CHILDREN = 25e3;
     const state = { ...previous, scope, content, extract };
     const current = () => ({ ...state, ids: [...known] });
     const drainChildren = () => {
@@ -1721,14 +1759,22 @@ var ReadwiseReaderConnector = class extends Connector {
         extractChanged,
         rebuild
       });
+      const forced = pending && request2 != null && request2.force;
       if (rebuild) {
-        const stale = [...known];
+        const stale = [...known, ...state.v2ids ?? []];
         known.clear();
         titles.clear();
+        authors.clear();
+        state.v2ids = [];
         state.cursor = null;
         state.resumeCursor = null;
         removed += stale.length;
         yield { updates: deletesFor(stale), state: current() };
+      } else if (!options.includeV2Books && (state.v2ids?.length ?? 0) > 0) {
+        const staleV2 = state.v2ids ?? [];
+        state.v2ids = [];
+        removed += staleV2.length;
+        yield { updates: deletesFor(staleV2), state: current() };
       }
       const full = state.cursor == null;
       if (full) {
@@ -1828,6 +1874,8 @@ var ReadwiseReaderConnector = class extends Connector {
           if (updates.length === 0) {
             continue;
           }
+          state.titles = Object.fromEntries(titles);
+          state.authors = Object.fromEntries(authors);
           upserts += 1;
           yield { updates, state: current() };
         }
@@ -1843,7 +1891,7 @@ var ReadwiseReaderConnector = class extends Connector {
           this.signal,
           limiter
         );
-        const before = new Set(previous.v2ids ?? []);
+        const before = new Set(state.v2ids ?? []);
         const seen = /* @__PURE__ */ new Set();
         const updates = [];
         for (const highlight of pull.items) {
@@ -1871,15 +1919,22 @@ var ReadwiseReaderConnector = class extends Connector {
           const plan = planReconcile(
             before,
             seen,
-            previous.collapses ?? 0
+            previous.v2Collapses ?? 0
           );
           state.v2ids = [...seen];
-          if (plan.collapsed) {
+          state.v2Collapses = plan.consecutiveCollapses;
+          if (plan.collapsed && !forced) {
             console.warn(
-              `${LOG} book highlights: saw only ${plan.seenCount} of ${plan.knownCount}; withholding ${plan.missing.length} deletion(s) this time`
+              `${LOG} book highlights: saw only ${plan.seenCount} of ${plan.knownCount}; withholding ${plan.missing.length} deletion(s) this time (attempt ${plan.consecutiveCollapses} of ${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to "reconcile-force" to apply them now.`
             );
           } else {
+            if (plan.collapsed) {
+              console.warn(
+                `${LOG} book highlights: applying ${plan.missing.length} deletion(s) with the drift guard overridden`
+              );
+            }
             updates.push(...deletesFor(plan.missing));
+            state.v2Collapses = 0;
           }
         } else {
           state.v2ids = [...seen];
@@ -1891,38 +1946,44 @@ var ReadwiseReaderConnector = class extends Connector {
       state.cursor = new Date(startedAt).toISOString();
       state.pollsSinceReconcile = (previous.pollsSinceReconcile ?? 0) + 1;
       if (options.reconcileDeletes) {
-        const forced = pending && request2 != null && request2.force;
         const due = forced || state.pollsSinceReconcile >= options.reconcileIntervalPolls;
         if (due) {
           const seen = await this.enumerate(options, limiter);
-          const plan = planReconcile(
-            known,
-            seen,
-            previous.collapses ?? 0
-          );
-          state.collapses = plan.consecutiveCollapses;
-          if (plan.collapsed && !forced) {
+          if (seen == null) {
             state.pollsSinceReconcile = 0;
             console.warn(
-              `${LOG} full check saw only ${plan.seenCount} of ${plan.knownCount} documents; withholding ${plan.missingCount} deletion(s) this time (attempt ${plan.consecutiveCollapses} of ${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to "reconcile-force" to apply them now.`
+              `${LOG} full check did not finish; skipping deletion this time and trying again at the next scheduled check`
             );
           } else {
-            if (plan.collapsed) {
+            const plan = planReconcile(
+              known,
+              seen,
+              previous.collapses ?? 0
+            );
+            state.collapses = plan.consecutiveCollapses;
+            if (plan.collapsed && !forced) {
+              state.pollsSinceReconcile = 0;
               console.warn(
-                `${LOG} applying ${plan.missingCount} deletion(s) with the drift guard overridden`
+                `${LOG} full check saw only ${plan.seenCount} of ${plan.knownCount} documents; withholding ${plan.missingCount} deletion(s) this time (attempt ${plan.consecutiveCollapses} of ${MAX_CONFIRMED_COLLAPSES}). Set the reindex field to "reconcile-force" to apply them now.`
               );
-            }
-            for (const id of plan.missing) {
-              known.delete(id);
-            }
-            removed += plan.missing.length;
-            state.pollsSinceReconcile = 0;
-            state.collapses = 0;
-            if (plan.missing.length > 0) {
-              yield {
-                updates: deletesFor(plan.missing),
-                state: current()
-              };
+            } else {
+              if (plan.collapsed) {
+                console.warn(
+                  `${LOG} applying ${plan.missingCount} deletion(s) with the drift guard overridden`
+                );
+              }
+              for (const id of plan.missing) {
+                known.delete(id);
+              }
+              removed += plan.missing.length;
+              state.pollsSinceReconcile = 0;
+              state.collapses = 0;
+              if (plan.missing.length > 0) {
+                yield {
+                  updates: deletesFor(plan.missing),
+                  state: current()
+                };
+              }
             }
           }
         }
@@ -1991,6 +2052,13 @@ var ReadwiseReaderConnector = class extends Connector {
       return [];
     }
     known.add(id);
+    titles.set(id, wire.title);
+    const author = metadataString(wire.metadata, "author");
+    if (author != null) {
+      authors.set(id, author);
+    } else {
+      authors.delete(id);
+    }
     return [upsert(wire)];
   }
   /**
@@ -2017,11 +2085,13 @@ var ReadwiseReaderConnector = class extends Connector {
    */
   async enumerate(options, limiter) {
     const seen = /* @__PURE__ */ new Set();
+    const walk = newWalk();
     for await (const page of listPages(
       options.token,
       { limit: DEFAULT_LIMIT },
       this.signal,
-      limiter
+      limiter,
+      walk
     )) {
       for (const doc of page.results ?? []) {
         const id = idOf(doc);
@@ -2029,6 +2099,12 @@ var ReadwiseReaderConnector = class extends Connector {
           seen.add(id);
         }
       }
+    }
+    if (!walk.completed) {
+      console.warn(
+        `${LOG} enumeration stopped early after ${walk.pages} page(s) (${walk.reason}); the missing ids cannot be trusted for deletion`
+      );
+      return null;
     }
     return seen;
   }

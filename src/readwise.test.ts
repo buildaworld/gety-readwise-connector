@@ -3,6 +3,7 @@ import {
 	createRateLimiter,
 	isOfflineError,
 	listPages,
+	listV2Highlights,
 	OfflineError,
 	retryDelayMs,
 } from './readwise.ts';
@@ -82,5 +83,116 @@ Deno.test('listPages gives up immediately when the network is down', async () =>
 	} finally {
 		globalThis.fetch = original;
 		createRateLimiter(0);
+	}
+});
+
+Deno.test('isOfflineError recognises Deno connection TypeError messages', () => {
+	// Deno's fetch rejects with a bare TypeError: no `.code` and no `.cause`,
+	// only the reason in the message.
+	const dns = new TypeError(
+		'error sending request from 127.0.0.1: dns error: failed to lookup address information',
+	);
+	assert.equal((dns as { code?: unknown }).code, undefined);
+	assert.equal(isOfflineError(dns), true);
+	assert.equal(
+		isOfflineError(
+			new TypeError(
+				'client error (Connect): Network is unreachable (os error 51)',
+			),
+		),
+		true,
+	);
+	assert.equal(
+		isOfflineError(new TypeError('Connection refused (os error 61)')),
+		true,
+	);
+	assert.equal(isOfflineError(new TypeError('no route to host')), true);
+	assert.equal(isOfflineError(new TypeError('host is unreachable')), true);
+
+	// Mid-stream resets are worth retrying, not treated as a dead network.
+	assert.equal(
+		isOfflineError(
+			new TypeError('error sending request: unexpected eof'),
+		),
+		false,
+	);
+	assert.equal(isOfflineError(new TypeError('tls handshake eof')), false);
+});
+
+Deno.test('listPages logs progress every 25 pages', async () => {
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	console.info = (...args: unknown[]) => {
+		infos.push(args.map((arg) => String(arg)).join(' '));
+	};
+	globalThis.fetch = (() => {
+		calls += 1;
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					results: [],
+					nextPageCursor: calls < 25 ? `cursor-${calls}` : null,
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
+			),
+		);
+	}) as typeof fetch;
+	try {
+		for await (
+			const _page of listPages(
+				'token',
+				{},
+				new AbortController().signal,
+				createRateLimiter(0),
+			)
+		) {
+			// Drain the walk.
+		}
+		assert.equal(calls, 25);
+		assert.equal(infos.length, 1);
+		assert.match(infos[0], /listed 25 page/);
+	} finally {
+		globalThis.fetch = originalFetch;
+		console.info = originalInfo;
+	}
+});
+
+Deno.test('collectV2 logs progress every 25 pages', async () => {
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	console.info = (...args: unknown[]) => {
+		infos.push(args.map((arg) => String(arg)).join(' '));
+	};
+	globalThis.fetch = (() => {
+		calls += 1;
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					results: [],
+					next: calls < 25
+						? `https://readwise.io/api/v2/highlights/?page=${calls + 1}`
+						: null,
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
+			),
+		);
+	}) as typeof fetch;
+	try {
+		const pull = await listV2Highlights(
+			'token',
+			new AbortController().signal,
+			createRateLimiter(0),
+		);
+		assert.deepEqual(pull, { items: [], complete: true });
+		assert.equal(calls, 25);
+		assert.equal(infos.length, 1);
+		assert.match(infos[0], /read 25 page/);
+	} finally {
+		globalThis.fetch = originalFetch;
+		console.info = originalInfo;
 	}
 });

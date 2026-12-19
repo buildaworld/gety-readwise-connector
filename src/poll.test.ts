@@ -176,9 +176,8 @@ function highlightDoc(
 
 const REINDEX_ID = '01test0000000000000000000a';
 
-const SCOPE = 'highlights=true;feed=false;books=false';
-const CONTENT = 'full=true';
-const SCOPE_V2 = 'highlights=true;feed=false;books=true';
+const SCOPE = 'highlights=true;feed=false';
+const CONTENT = 'full=true;max=524288';
 
 Deno.test('first poll walks the library and commits a watermark at the end', async () => {
 	const timers = stubTimers();
@@ -429,7 +428,7 @@ Deno.test('a rejected token produces an actionable error', async () => {
 		const runtime = configure(new ReadwiseReaderConnector(), baseConfig());
 		await assert.rejects(
 			() => collect(runtime),
-			/HTTP 401.*访问令牌 \(Access Token\) field/s,
+			/HTTP 401.*'token' \(Access Token\) field/s,
 		);
 	} finally {
 		stub.restore();
@@ -686,7 +685,7 @@ Deno.test('onLoad rejects a missing token before any request', async () => {
 		async () => {
 			await runtime.onLoad?.();
 		},
-		/config field "token" is required/,
+		/config field 'token' \(Access Token\) is required/,
 	);
 });
 
@@ -1130,7 +1129,7 @@ Deno.test('a vanished book highlight is deleted on the next poll', async () => {
 			baseConfig({ include_v2_book_highlights: true }),
 			{
 				cursor: '2026-02-02T00:00:00.000Z',
-				scope: SCOPE_V2,
+				scope: SCOPE,
 				content: CONTENT,
 				extract: String(EXTRACT_VERSION),
 				ids: [],
@@ -1176,4 +1175,351 @@ Deno.test('an offline poll is skipped instead of failing', async () => {
 	} finally {
 		globalThis.fetch = original;
 	}
+});
+
+Deno.test('turning book highlights off deletes v2 ids without rebuilding the v3 library', async () => {
+	const timers = stubTimers();
+	const gone = [bookHighlightId(65), bookHighlightId(66)];
+	const stub = stubFetch((url) => {
+		if (url.pathname.startsWith('/api/v2/')) {
+			throw new Error('classic API should not be called');
+		}
+		return jsonResponse({ results: [], nextPageCursor: null });
+	});
+	try {
+		const runtime = configure(
+			new ReadwiseReaderConnector(),
+			baseConfig({ include_v2_book_highlights: false }),
+			{
+				cursor: '2026-02-02T00:00:00.000Z',
+				scope: SCOPE,
+				content: CONTENT,
+				extract: String(EXTRACT_VERSION),
+				ids: ['doc-1'],
+				v2ids: gone,
+				pollsSinceReconcile: 1,
+			},
+		);
+		const results = await collect(runtime);
+
+		assert.deepEqual(updatesOf(results), [
+			{ kind: 'delete', id: gone[0] },
+			{ kind: 'delete', id: gone[1] },
+		]);
+		const [list] = stub.params();
+		assert.equal(list.searchParams.has('updatedAfter'), true);
+		const final = stateOf(results.at(-1));
+		assert.deepEqual(final.v2ids, []);
+		assert.deepEqual(final.ids, ['doc-1']);
+	} finally {
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('a max_content_kb change rebuilds and deletes classic book highlights too', async () => {
+	const timers = stubTimers();
+	const gone = bookHighlightId(65);
+	const stub = stubFetch(() =>
+		jsonResponse({
+			results: [articleDoc({ author: undefined })],
+			nextPageCursor: null,
+		})
+	);
+	try {
+		const runtime = configure(
+			new ReadwiseReaderConnector(),
+			baseConfig({ max_content_kb: 1024 }),
+			{
+				cursor: '2026-02-02T00:00:00.000Z',
+				scope: SCOPE,
+				// The old cap was 512 KB; moving it must force a rebuild.
+				content: 'full=true;max=524288',
+				extract: String(EXTRACT_VERSION),
+				ids: ['doc-1'],
+				v2ids: [gone],
+				authors: { 'doc-1': 'Stale Author', 'doc-old': 'Old Author' },
+				titles: { 'doc-1': 'Old Title', 'doc-old': 'Old' },
+			},
+		);
+		const results = await collect(runtime);
+
+		assert.deepEqual(results[0].updates, [
+			{ kind: 'delete', id: 'doc-1' },
+			{ kind: 'delete', id: gone },
+		]);
+		assert.equal(stub.params()[0].searchParams.has('updatedAfter'), false);
+		const final = stateOf(results.at(-1));
+		assert.deepEqual(final.v2ids, []);
+		assert.deepEqual(final.authors, {});
+		assert.deepEqual(final.titles, { 'doc-1': 'An Article' });
+	} finally {
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('an unfinished reconcile enumeration never deletes documents', async () => {
+	const timers = stubTimers();
+	const warnings = captureWarnings();
+	const stub = stubFetch((url) => {
+		if (url.searchParams.has('updatedAfter')) {
+			return jsonResponse({ results: [], nextPageCursor: null });
+		}
+		if (url.searchParams.get('pageCursor') == null) {
+			return jsonResponse({
+				results: [articleDoc({ id: 'doc-1' })],
+				nextPageCursor: 'loop-cursor',
+			});
+		}
+		return jsonResponse({ results: [], nextPageCursor: 'loop-cursor' });
+	});
+	try {
+		const runtime = configure(new ReadwiseReaderConnector(), baseConfig(), {
+			cursor: '2026-02-02T00:00:00.000Z',
+			scope: SCOPE,
+			content: CONTENT,
+			extract: String(EXTRACT_VERSION),
+			ids: ['doc-1', 'doc-2'],
+			pollsSinceReconcile: 288,
+		});
+		const results = await collect(runtime);
+
+		assert.deepEqual(
+			updatesOf(results).filter((update) => update.kind === 'delete'),
+			[],
+		);
+		assert.equal(
+			warnings.warnings.some((line) => /enumeration stopped early/.test(line)),
+			true,
+		);
+		assert.equal(
+			warnings.warnings.some((line) => /full check did not finish/.test(line)),
+			true,
+		);
+		const final = stateOf(results.at(-1));
+		assert.deepEqual([...(final.ids ?? [])].sort(), ['doc-1', 'doc-2']);
+		assert.equal(final.pollsSinceReconcile, 0);
+	} finally {
+		warnings.restore();
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('book-highlight drift guard counts separately from the Reader walk', async () => {
+	const timers = stubTimers();
+	const warnings = captureWarnings();
+	const v2ids = Array.from({ length: 20 }, (_, i) => bookHighlightId(1000 + i));
+	const stub = stubFetch((url) => {
+		if (url.pathname.startsWith('/api/v2/books/')) {
+			return jsonResponse({ results: [], next: null });
+		}
+		if (url.pathname.startsWith('/api/v2/highlights/')) {
+			return jsonResponse({
+				results: [{ id: 1000, text: 'Kept highlight', book_id: 7 }],
+				next: null,
+			});
+		}
+		return jsonResponse({ results: [], nextPageCursor: null });
+	});
+	try {
+		const runtime = configure(
+			new ReadwiseReaderConnector(),
+			baseConfig({ include_v2_book_highlights: true }),
+			{
+				cursor: '2026-02-02T00:00:00.000Z',
+				scope: SCOPE,
+				content: CONTENT,
+				extract: String(EXTRACT_VERSION),
+				ids: [],
+				v2ids,
+				collapses: 2,
+				v2Collapses: 0,
+				pollsSinceReconcile: 1,
+			},
+		);
+		const results = await collect(runtime);
+
+		assert.equal(
+			updatesOf(results).some((update) =>
+				update.kind === 'delete' && update.id.startsWith('RW2')
+			),
+			false,
+		);
+		const final = stateOf(results.at(-1));
+		assert.equal(final.v2Collapses, 1);
+		assert.equal(final.collapses, 2);
+		assert.deepEqual(final.v2ids, [v2ids[0]]);
+		assert.equal(
+			warnings.warnings.some((line) =>
+				/book highlights: saw only 1 of 20/.test(line)
+			),
+			true,
+		);
+	} finally {
+		warnings.restore();
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('reconcile-force applies book-highlight deletions withheld by the guard', async () => {
+	const timers = stubTimers();
+	const warnings = captureWarnings();
+	const v2ids = Array.from({ length: 20 }, (_, i) => bookHighlightId(1000 + i));
+	const missing = v2ids.slice(1);
+	const stub = stubFetch((url) => {
+		if (url.pathname.startsWith('/api/v2/books/')) {
+			return jsonResponse({ results: [], next: null });
+		}
+		if (url.pathname.startsWith('/api/v2/highlights/')) {
+			return jsonResponse({
+				results: [{ id: 1000, text: 'Kept highlight', book_id: 7 }],
+				next: null,
+			});
+		}
+		return jsonResponse({ results: [], nextPageCursor: null });
+	});
+	try {
+		const runtime = configure(
+			new ReadwiseReaderConnector(),
+			baseConfig({
+				include_v2_book_highlights: true,
+				reindex: 'reconcile-force',
+			}),
+			{
+				cursor: '2026-02-02T00:00:00.000Z',
+				scope: SCOPE,
+				content: CONTENT,
+				extract: String(EXTRACT_VERSION),
+				ids: [],
+				v2ids,
+				v2Collapses: 0,
+				pollsSinceReconcile: 1,
+			},
+		);
+		const results = await collect(runtime);
+
+		const deletes = updatesOf(results)
+			.filter((update) => update.kind === 'delete')
+			.map((update) => update.kind === 'delete' ? update.id : '');
+		assert.deepEqual(deletes.sort(), [...missing].sort());
+		const final = stateOf(results.at(-1));
+		assert.equal(final.v2Collapses, 0);
+		assert.deepEqual(final.v2ids, [v2ids[0]]);
+	} finally {
+		warnings.restore();
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('reindexing one document refreshes its cached title and author', async () => {
+	const timers = stubTimers();
+	const stub = stubFetch((url) => {
+		if (url.searchParams.has('id')) {
+			return jsonResponse({
+				results: [articleDoc({
+					id: REINDEX_ID,
+					title: 'Fresh Title',
+					author: 'Fresh Author',
+				})],
+				nextPageCursor: null,
+			});
+		}
+		return jsonResponse({ results: [], nextPageCursor: null });
+	});
+	try {
+		const runtime = configure(
+			new ReadwiseReaderConnector(),
+			baseConfig({ reindex: REINDEX_ID }),
+			{
+				cursor: '2026-02-02T00:00:00.000Z',
+				scope: SCOPE,
+				content: CONTENT,
+				extract: String(EXTRACT_VERSION),
+				ids: [REINDEX_ID],
+				titles: { [REINDEX_ID]: 'Old Title' },
+				authors: { [REINDEX_ID]: 'Old Author' },
+				pollsSinceReconcile: 1,
+			},
+		);
+		const results = await collect(runtime);
+
+		const final = stateOf(results.at(-1));
+		assert.equal(final.titles?.[REINDEX_ID], 'Fresh Title');
+		assert.equal(final.authors?.[REINDEX_ID], 'Fresh Author');
+	} finally {
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('more than 2000 highlights keep their parent title when the parent comes later', async () => {
+	const timers = stubTimers();
+	const count = 2_100;
+	const highlights = Array.from(
+		{ length: count },
+		(_, i) =>
+			highlightDoc({
+				id: `hl-${String(i).padStart(4, '0')}`,
+				parent_id: 'doc-1',
+			}),
+	);
+	const stub = stubFetch((url) => {
+		if (url.searchParams.get('pageCursor') == null) {
+			return jsonResponse({ results: highlights, nextPageCursor: 'next' });
+		}
+		return jsonResponse({
+			results: [articleDoc({ id: 'doc-1' })],
+			nextPageCursor: null,
+		});
+	});
+	try {
+		const runtime = configure(new ReadwiseReaderConnector(), baseConfig());
+		const results = await collect(runtime);
+
+		const first = updatesOf(results).find((update) =>
+			update.kind === 'upsert' && update.doc.id === 'hl-0000'
+		);
+		assert.ok(first && first.kind === 'upsert');
+		assert.equal(
+			(first.doc.metadata as Record<string, unknown>).parent_title,
+			'An Article',
+		);
+	} finally {
+		stub.restore();
+		timers();
+	}
+});
+
+Deno.test('a Deno-style offline TypeError skips the poll', async () => {
+	const original = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = (() => {
+		calls += 1;
+		throw new TypeError(
+			'error sending request from 127.0.0.1: dns error: failed to lookup address information: nodename nor servname provided',
+		);
+	}) as typeof fetch;
+	try {
+		const runtime = configure(new ReadwiseReaderConnector(), baseConfig(), {
+			cursor: '2026-02-02T00:00:00.000Z',
+			scope: SCOPE,
+			content: CONTENT,
+			extract: String(EXTRACT_VERSION),
+			ids: ['doc-1'],
+		});
+		const results = await collect(runtime);
+
+		assert.equal(results.length, 0);
+		assert.equal(calls, 1);
+	} finally {
+		globalThis.fetch = original;
+	}
+});
+
+Deno.test('extractor version covers the self-closing noise fix', () => {
+	assert.equal(EXTRACT_VERSION, 7);
 });

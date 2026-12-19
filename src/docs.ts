@@ -275,13 +275,20 @@ export function buildContent(
 	parent?: ParentInfo | null,
 ): DocContent | null {
 	const limit = options.maxContentBytes ?? MAX_DOC_BYTES;
+	// HTML is far bulkier than the Markdown it renders to; trimming it to a
+	// generous multiple of the content cap keeps a multi-megabyte EPUB/PDF from
+	// being fully tokenised only to be cut back to `limit` afterwards. The 2 MiB
+	// floor keeps small caps from clipping ordinary articles.
+	const maxHtmlChars = limit < MAX_DOC_BYTES
+		? Math.max(limit * 8, 2 * 1024 * 1024)
+		: undefined;
 	const kind = documentKind(doc);
 	let body: DocContent | null = null;
 
 	if (options.fetchFullContent) {
 		const html = nonEmptyString(doc.html_content);
 		if (html != null) {
-			const markdown = htmlToMarkdown(html);
+			const markdown = htmlToMarkdown(html, maxHtmlChars);
 			if (markdown.trim() !== '') {
 				body = { text: markdown, format: 'markdown' };
 			}
@@ -292,7 +299,7 @@ export function buildContent(
 		const raw = nonEmptyString(doc.content) ?? nonEmptyString(doc.text);
 		if (raw != null) {
 			const looksLikeHtml = LOOKS_LIKE_HTML.test(raw);
-			const text = looksLikeHtml ? htmlToMarkdown(raw) : raw;
+			const text = looksLikeHtml ? htmlToMarkdown(raw, maxHtmlChars) : raw;
 			if (text.trim() !== '') {
 				body = { text, format: looksLikeHtml ? 'markdown' : 'plaintext' };
 			}

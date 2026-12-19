@@ -152,10 +152,9 @@ export function parseReindex(value: unknown): ReindexTarget | null {
  * changes which documents exist, so the stored index has to be rebuilt.
  */
 export function scopeSignature(
-	options: ScopeFilter & { includeV2Books?: boolean },
+	options: ScopeFilter,
 ): string {
-	return `highlights=${options.includeHighlights};feed=${options.includeFeed}` +
-		`;books=${options.includeV2Books === true}`;
+	return `highlights=${options.includeHighlights};feed=${options.includeFeed}`;
 }
 
 /**
@@ -164,7 +163,9 @@ export function scopeSignature(
  * a change here also rebuilds the index.
  */
 export function contentSignature(options: BuildOptions): string {
-	return `full=${options.fetchFullContent}`;
+	return `full=${options.fetchFullContent};max=${
+		options.maxContentBytes ?? MAX_DOC_BYTES
+	}`;
 }
 
 function flag(value: unknown, fallback: boolean): boolean {

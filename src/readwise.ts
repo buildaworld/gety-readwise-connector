@@ -153,8 +153,8 @@ export function createRateLimiter(
 export function requireToken(value: unknown): string {
 	if (typeof value !== 'string' || value.trim() === '') {
 		throw new Error(
-			'Readwise Reader connector config field "token" is required. ' +
-				`Create one at ${ACCESS_TOKEN_URL}.`,
+			"Readwise Reader connector config field 'token' (Access Token) " +
+				`is required. Create one at ${ACCESS_TOKEN_URL}.`,
 		);
 	}
 	return value.trim();
@@ -191,6 +191,12 @@ export async function* listPages(
 			limiter,
 		);
 		walk.pages += 1;
+		if (walk.pages % 25 === 0) {
+			// Gety kills a poll after ten idle minutes. A long library walk makes
+			// no other output, so a quiet progress line keeps the host from
+			// treating a healthy enumeration as hung and starting it over.
+			console.info(`readwise_reader: listed ${walk.pages} page(s) so far`);
+		}
 		yield page;
 
 		const next = page.nextPageCursor;
@@ -344,6 +350,18 @@ const OFFLINE_CODES = new Set([
 	'ECONNREFUSED',
 ]);
 
+/**
+ * Deno's `fetch` has no `.code`/`.cause` on connection failures: the reason is
+ * only spelled out in the `TypeError` message. Mid-stream resets (`unexpected
+ * eof`, TLS handshake EOF) are deliberately not matched: those are worth a
+ * retry, unlike a machine that has no route to the network at all.
+ */
+const OFFLINE_MESSAGE = new RegExp(
+	'(?:dns error|failed to lookup address|network is unreachable|' +
+		'no route to host|host is unreachable|connection refused)',
+	'i',
+);
+
 /** Whether an error means "the network is down" rather than "the server failed". */
 export function isOfflineError(error: unknown): boolean {
 	if (error instanceof OfflineError) {
@@ -352,11 +370,22 @@ export function isOfflineError(error: unknown): boolean {
 	if (error == null || typeof error !== 'object') {
 		return false;
 	}
-	const record = error as { name?: unknown; code?: unknown; cause?: unknown };
+	const record = error as {
+		name?: unknown;
+		code?: unknown;
+		message?: unknown;
+		cause?: unknown;
+	};
 	if (record.name === 'OfflineError') {
 		return true;
 	}
 	if (typeof record.code === 'string' && OFFLINE_CODES.has(record.code)) {
+		return true;
+	}
+	if (
+		(error instanceof TypeError || record.name === 'TypeError') &&
+		typeof record.message === 'string' && OFFLINE_MESSAGE.test(record.message)
+	) {
 		return true;
 	}
 	if (record.cause != null && isOfflineError(record.cause)) {
@@ -509,8 +538,8 @@ async function describeError(
 	if (response.status === 401 || response.status === 403) {
 		return new Error(
 			`${message}\n` +
-				'The access token was rejected. Copy a fresh token from ' +
-				`${ACCESS_TOKEN_URL} into the connector's 访问令牌 (Access Token) ` +
+				'Readwise rejected the token. Copy a fresh value from ' +
+				`${ACCESS_TOKEN_URL} into the connector's 'token' (Access Token) ` +
 				'field. ' +
 				'Reader tokens are long-lived, but they are invalidated when the ' +
 				'account password or Readwise session changes.',
@@ -649,6 +678,9 @@ async function collectV2<T>(
 			'/api/v2/',
 		);
 		pages += 1;
+		if (pages % 25 === 0) {
+			console.info(`readwise_reader: read ${pages} page(s) from ${first}`);
+		}
 		items.push(...(page.results ?? []));
 		const next: string | null | undefined = page.next;
 		url = typeof next === 'string' && next !== '' ? next : null;
